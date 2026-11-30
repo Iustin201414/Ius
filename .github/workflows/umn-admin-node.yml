@@ -1,0 +1,711 @@
+name: UMN Admin Node V1.0
+
+'on':
+  push:
+    branches:
+      - main
+    paths:
+      - .github/umn-admin-node-*.trigger
+  workflow_dispatch:
+    inputs:
+      service_minutes:
+        description: Admin node lifetime for this run
+        type: choice
+        required: true
+        default: '340'
+        options:
+          - '60'
+          - '180'
+          - '300'
+          - '340'
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: umn-admin-node
+  cancel-in-progress: false
+
+jobs:
+  admin-node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      UMN_DOMAIN: umn.internal
+      UMN_ADMIN_API_TAILSCALE_PORT: '8787'
+      UMN_TS_USER_API_KEY: ${{ secrets.UMN_TS_USER_API_KEY }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Checkout Admin repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Validate Tailscale federation discovery variables
+        shell: bash
+        env:
+          TS_INSTANCE_CLIENT_ID: ${{ vars.UMN_TS_INSTANCE_CLIENT_ID }}
+          TS_INSTANCE_AUDIENCE: ${{ vars.UMN_TS_INSTANCE_AUDIENCE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TS_INSTANCE_CLIENT_ID" ] || [ -z "$TS_INSTANCE_AUDIENCE" ]; then
+            echo "::error::Set UMN_TS_INSTANCE_CLIENT_ID and UMN_TS_INSTANCE_AUDIENCE in Admin repository Settings > Secrets and variables > Actions > Variables."
+            exit 1
+          fi
+          if [[ ! "$TS_INSTANCE_CLIENT_ID" =~ ^[A-Za-z0-9_-]{8,128}$ ]]; then
+            echo "::error::UMN_TS_INSTANCE_CLIENT_ID has an invalid format."
+            exit 1
+          fi
+          if [ "$TS_INSTANCE_AUDIENCE" != "api.tailscale.com/$TS_INSTANCE_CLIENT_ID" ]; then
+            echo "::error::UMN_TS_INSTANCE_AUDIENCE must equal api.tailscale.com/<Client ID>."
+            exit 1
+          fi
+          echo "Tailscale federation discovery variables are present and internally consistent."
+
+      - name: Validate Tailscale OAuth configuration
+        shell: bash
+        env:
+          TS_CLIENT_ID: ${{ secrets.UMN_TS_ADMIN_CLIENT_ID }}
+          TS_CLIENT_SECRET: ${{ secrets.UMN_TS_ADMIN_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TS_CLIENT_ID" ] || [ -z "$TS_CLIENT_SECRET" ]; then
+            echo "::error::Set UMN_TS_ADMIN_CLIENT_ID and UMN_TS_ADMIN_CLIENT_SECRET in Admin repository Actions Secrets."
+            exit 1
+          fi
+
+      - name: Install CoreDNS and Python dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Public dependencies are installed BEFORE Tailscale joins the tailnet,
+          # so UMN split DNS can never interfere with PyPI or Docker Hub.
+          for attempt in $(seq 1 10); do
+            if getent ahostsv4 pypi.org >/dev/null 2>&1 && getent ahostsv4 registry-1.docker.io >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$attempt" -eq 10 ]; then
+              echo "::error::Public DNS is unavailable before Tailscale connection."
+              cat /etc/resolv.conf || true
+              exit 1
+            fi
+            sleep 3
+          done
+
+          python -m pip install --disable-pip-version-check --retries 5 --timeout 30 flask 'PyJWT[crypto]' requests
+          python -m py_compile server/umn_api.py server/umn_bootstrap_proxy.py scripts/umn-mail-backup.py scripts/umn-mail-service.py
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dnsutils
+          docker pull coredns/coredns:1.13.1
+          mkdir -p database logs runtime
+          touch database/hosts.umn.internal
+          git config user.name "UMN Admin Bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Provision isolated PostgreSQL for UMN Mail
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends postgresql postgresql-client
+          sudo systemctl enable --now postgresql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET listen_addresses = '127.0.0.1,::1';"
+          sudo systemctl restart postgresql
+          for attempt in $(seq 1 20); do
+            if pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then break; fi
+            if [ "$attempt" -eq 20 ]; then
+              echo "::error::Local PostgreSQL did not become ready."
+              sudo journalctl -u postgresql --no-pager -n 100 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          DB_PASSWORD="$(openssl rand -hex 32)"
+          MAIL_ADMIN_PASSWORD="$(openssl rand -hex 32)"
+          sudo -u postgres psql -v ON_ERROR_STOP=1 <<SQL
+          DO \$do\$
+          BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'stalwart') THEN
+              ALTER ROLE stalwart WITH LOGIN PASSWORD '${DB_PASSWORD}';
+            ELSE
+              CREATE ROLE stalwart LOGIN PASSWORD '${DB_PASSWORD}';
+            END IF;
+          END
+          \$do\$;
+          SELECT 'CREATE DATABASE stalwart OWNER stalwart'
+            WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'stalwart') \gexec
+          ALTER DATABASE stalwart OWNER TO stalwart;
+          SQL
+          DATABASE_URL="postgresql://stalwart:${DB_PASSWORD}@127.0.0.1:5432/stalwart"
+          {
+            echo "STALWART_DB_PASSWORD=$DB_PASSWORD"
+            echo "STALWART_ADMIN_PASSWORD=$MAIL_ADMIN_PASSWORD"
+            echo "STALWART_DATABASE_URL=$DATABASE_URL"
+          } >> "$GITHUB_ENV"
+          mkdir -p runtime
+          umask 077
+          printf 'STALWART_DATABASE_URL=%s\n' "$DATABASE_URL" > runtime/stalwart-postgres.env
+          echo "PostgreSQL is ready on loopback only; the Stalwart database and restricted role are provisioned."
+
+      - name: Verify UMN Mail backup encryption and signature
+        shell: bash
+        env:
+          UMN_GH_APP_PRIVATE_KEY: ${{ secrets.UMN_GH_APP_PRIVATE_KEY }}
+        run: python scripts/umn-mail-backup.py self-test
+
+      - name: Restore and verify the previous signed UMN Mail database snapshot
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          UMN_GH_APP_PRIVATE_KEY: ${{ secrets.UMN_GH_APP_PRIVATE_KEY }}
+        run: python scripts/umn-mail-backup.py restore
+
+      - name: Publish the initial signed UMN Mail database snapshot
+        continue-on-error: true
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          UMN_GH_APP_PRIVATE_KEY: ${{ secrets.UMN_GH_APP_PRIVATE_KEY }}
+        run: python scripts/umn-mail-backup.py backup
+
+      - name: Validate central Minecraft Hosting federation settings
+        shell: bash
+        env:
+          UMN_GH_APP_ID: ${{ vars.UMN_GH_APP_ID }}
+          UMN_GH_APP_PRIVATE_KEY: ${{ secrets.UMN_GH_APP_PRIVATE_KEY }}
+          TS_INSTANCE_CLIENT_ID: ${{ vars.UMN_TS_INSTANCE_CLIENT_ID }}
+          TS_INSTANCE_AUDIENCE: ${{ vars.UMN_TS_INSTANCE_AUDIENCE }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, re
+          from cryptography.hazmat.primitives import serialization
+          app_id = str(os.environ.get("UMN_GH_APP_ID", "")).strip()
+          private_key = os.environ.get("UMN_GH_APP_PRIVATE_KEY", "").strip()
+          private_key = private_key.replace("\\r\\n", "\\n").replace("\\n", "\n")
+          client_id = str(os.environ.get("TS_INSTANCE_CLIENT_ID", "")).strip()
+          audience = str(os.environ.get("TS_INSTANCE_AUDIENCE", "")).strip()
+          if not app_id.isdigit() or not private_key:
+              raise SystemExit("::error::Existing Admin GitHub App credentials are unavailable.")
+          if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", client_id) or audience != f"api.tailscale.com/{client_id}":
+              raise SystemExit("::error::Tailscale federation client ID or audience is invalid.")
+          key = serialization.load_pem_private_key(private_key.encode(), password=None)
+          if key.key_size < 2048:
+              raise SystemExit("::error::Admin GitHub App signing key is too small.")
+          print("[UMN Admin] Federation settings validated. Discovery will be published only after the secure bootstrap relay is live.")
+          PY
+
+      - name: Restore or create the persistent UMN Admin Tailscale device
+        id: umn-admin-tailscale
+        shell: bash
+        env:
+          TS_CLIENT_SECRET: ${{ secrets.UMN_TS_ADMIN_CLIENT_SECRET }}
+          UMN_GH_APP_PRIVATE_KEY: ${{ secrets.UMN_GH_APP_PRIVATE_KEY }}
+        run: bash .github/scripts/umn-admin-persistent-tailscale.sh
+
+      - name: Verify the UMN Admin device exists in Tailscale and is online
+        id: umn-admin-tailscale-verify
+        if: steps.umn-admin-tailscale.outcome == 'success'
+        shell: bash
+        env:
+          UMN_ADMIN_TAILSCALE_RESTORED: ${{ env.UMN_ADMIN_TAILSCALE_RESTORED }}
+        run: bash .github/scripts/umn-admin-verify-tailscale.sh
+
+      - name: Save initial encrypted UMN Admin Tailscale identity
+        if: steps.umn-admin-tailscale-verify.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UMN_GH_APP_PRIVATE_KEY: ${{ secrets.UMN_GH_APP_PRIVATE_KEY }}
+        run: bash .github/scripts/umn-admin-save-tailscale-state.sh
+
+      - name: Grant the runner permission to control Tailscale without replacing public DNS
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo tailscale set --operator="$USER" --accept-dns=false --ssh
+          sudo touch /root/.bashrc
+          if ! sudo grep -Fqx '# UMN SSH: use Bash native command-not-found output' /root/.bashrc; then
+            printf '%s\n' '# UMN SSH: use Bash native command-not-found output' 'unset -f command_not_found_handle 2>/dev/null || true' | sudo tee -a /root/.bashrc >/dev/null
+          fi
+          tailscale status
+          echo "Tailscale is connected, Tailscale SSH is enabled on the Admin node, and public DNS is unchanged."
+
+      - name: Verify public DNS remains available after Tailscale connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 10); do
+            if getent ahostsv4 pypi.org >/dev/null 2>&1 && getent ahostsv4 api.tailscale.com >/dev/null 2>&1; then
+              echo "Public DNS resolution is healthy after Tailscale connection."
+              exit 0
+            fi
+            echo "Waiting for public DNS after Tailscale connection (attempt $attempt/10)..."
+            sleep 3
+          done
+
+          echo "::error::Public DNS resolution failed after Tailscale connected."
+          echo "--- /etc/resolv.conf ---"
+          cat /etc/resolv.conf || true
+          echo "--- resolver status ---"
+          resolvectl status || true
+          echo "--- Tailscale status ---"
+          tailscale status || true
+          exit 1
+
+      - name: Set stable UMN Admin MagicDNS hostname and disable public sharing
+        shell: bash
+        run: |
+          set -euo pipefail
+          tailscale set --hostname=umn-admin
+          # Clear any previous public Funnel or private Serve listener.
+          # The dashboard is reachable directly only through the Tailscale IP.
+          # Reset subcommands do not accept --yes; that flag is only for
+          # interactive configuration commands, not reset.
+          sudo tailscale funnel reset
+          sudo tailscale serve reset
+
+      - name: Generate per-run dashboard credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p runtime logs
+          DASHBOARD_PASSWORD="$(openssl rand -hex 24)"
+          {
+            echo "UMN_DASHBOARD_PASSWORD=$DASHBOARD_PASSWORD"
+          } >> "$GITHUB_ENV"
+          echo "Dashboard credentials generated for this Admin session."
+
+      - name: Start private UMN DNS and registry API
+        shell: bash
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          UMN_GH_APP_ID: ${{ vars.UMN_GH_APP_ID }}
+          UMN_GH_APP_PRIVATE_KEY: ${{ secrets.UMN_GH_APP_PRIVATE_KEY }}
+          UMN_ADMIN_REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
+          ADMIN_IP="$(tailscale ip -4 | head -n 1)"
+          if [ -z "$ADMIN_IP" ]; then
+            echo "::error::Tailscale did not assign an IPv4 address to the Admin node."
+            exit 1
+          fi
+          echo "UMN_ADMIN_TAILSCALE_IP=$ADMIN_IP" >> "$GITHUB_ENV"
+          echo "============================================================"
+          echo "UMN ADMIN NODE ONLINE"
+          echo "Tailscale IPv4 : $ADMIN_IP"
+          echo "Registry API   : http://admin.umn.internal:8787"
+          echo "Private DNS    : admin.umn.internal / *.umn.internal"
+          echo "============================================================"
+
+          export UMN_ADMIN_TAILSCALE_IP="$ADMIN_IP"
+          printf '%s admin.umn.internal api.umn.internal mail.umn.internal umn.internal\n' "$ADMIN_IP" > database/hosts.umn.internal
+          docker run -d --name umn-coredns --restart=no --network host \
+            -e UMN_ADMIN_TAILSCALE_IP="$ADMIN_IP" \
+            -v "$GITHUB_WORKSPACE/coredns/Corefile:/Corefile:ro" \
+            -v "$GITHUB_WORKSPACE/database/hosts.umn.internal:/opt/umn/database/hosts.umn.internal:ro" \
+            coredns/coredns:1.13.1 -conf /Corefile
+
+          DNS_READY=0
+          for attempt in $(seq 1 15); do
+            if curl -fsS "http://$ADMIN_IP:8080/health" >/dev/null 2>&1; then
+              DNS_READY=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$DNS_READY" -ne 1 ]; then
+            echo "::error::CoreDNS did not become healthy on the Admin Tailscale IP."
+            docker logs umn-coredns || true
+            exit 1
+          fi
+          echo "CoreDNS HTTP health check passed. Testing actual DNS service on UDP and TCP port 53..."
+
+          DNS_UDP_RESULT="$(dig +time=3 +tries=1 +short @"$ADMIN_IP" admin.umn.internal A)"
+          if [ "$DNS_UDP_RESULT" != "$ADMIN_IP" ]; then
+            echo "::error::CoreDNS UDP/53 returned '$DNS_UDP_RESULT' instead of '$ADMIN_IP' for admin.umn.internal."
+            dig +time=3 +tries=1 @"$ADMIN_IP" admin.umn.internal A || true
+            docker logs umn-coredns || true
+            exit 1
+          fi
+
+          DNS_TCP_RESULT="$(dig +tcp +time=3 +tries=1 +short @"$ADMIN_IP" admin.umn.internal A)"
+          if [ "$DNS_TCP_RESULT" != "$ADMIN_IP" ]; then
+            echo "::error::CoreDNS TCP/53 returned '$DNS_TCP_RESULT' instead of '$ADMIN_IP' for admin.umn.internal."
+            dig +tcp +time=3 +tries=1 @"$ADMIN_IP" admin.umn.internal A || true
+            docker logs umn-coredns || true
+            exit 1
+          fi
+
+          echo "CoreDNS answers correctly over UDP and TCP: admin.umn.internal -> $ADMIN_IP"
+          DNS_API_RESULT="$(dig +time=3 +tries=1 +short @"$ADMIN_IP" api.umn.internal A)"
+          if [ "$DNS_API_RESULT" != "$ADMIN_IP" ]; then
+            echo "::error::CoreDNS did not resolve api.umn.internal to the Admin node."
+            dig +time=3 +tries=1 @"$ADMIN_IP" api.umn.internal A || true
+            docker logs umn-coredns || true
+            exit 1
+          fi
+          echo "Private password-reset hostname verified: api.umn.internal -> $ADMIN_IP"
+
+          export UMN_GH_APP_ID UMN_GH_APP_PRIVATE_KEY
+          nohup python server/umn_api.py --host "$UMN_ADMIN_TAILSCALE_IP" --port 8787 > logs/umn-api.log 2>&1 &
+          echo $! > runtime/umn-api.pid
+
+          for attempt in $(seq 1 30); do
+            if curl -fsS "http://$ADMIN_IP:8787/health" >/tmp/umn-health.json; then
+              cat /tmp/umn-health.json
+              break
+            fi
+            sleep 2
+          done
+          if ! curl -fsS "http://$ADMIN_IP:8787/health" >/dev/null; then
+            cat logs/umn-api.log || true
+            docker logs umn-coredns || true
+            exit 1
+          fi
+
+          DASHBOARD_CODE="$(curl -sS --max-time 10 -o /tmp/umn-dashboard-login.html -w '%{http_code}' "http://$ADMIN_IP:8787/dashboard")"
+          if [ "$DASHBOARD_CODE" != "200" ] || ! grep -q "DASHBIRD" /tmp/umn-dashboard-login.html; then
+            echo "::error::DASHBIRD dashboard did not render its secure sign-in page (HTTP $DASHBOARD_CODE)."
+            cat logs/umn-api.log || true
+            exit 1
+          fi
+          echo "DASHBIRD dashboard sign-in page passed its startup smoke check."
+          echo "============================================================"
+          echo "DASHBIRD PRIVATE ACCESS"
+          echo "Dashboard URL       : http://admin.umn.internal:8787/dashboard"
+          echo "Tailscale IPv4      : $ADMIN_IP"
+          echo "UMN DASHBOARD PASSWORD: $UMN_DASHBOARD_PASSWORD"
+          echo "Keep this password private. It changes on every Admin session."
+          echo "============================================================"
+          RESET_INVALID_CODE="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "http://$ADMIN_IP:8787/reset/not-a-valid-token")"
+          if [ "$RESET_INVALID_CODE" != "404" ]; then
+            echo "::error::Password reset endpoint did not return HTTP 404 for an invalid token (got $RESET_INVALID_CODE)."
+            cat logs/umn-api.log || true
+            exit 1
+          fi
+          echo "Password reset endpoint rejects malformed tokens with HTTP 404."
+
+      - name: Start authenticated UMN state bootstrap tunnel
+        shell: bash
+        env:
+          UMN_GH_APP_ID: ${{ vars.UMN_GH_APP_ID }}
+          UMN_GH_APP_PRIVATE_KEY: ${{ secrets.UMN_GH_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p logs runtime
+          curl -fsSL --retry 5 --retry-delay 2 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
+          UMN_BOOTSTRAP_UPSTREAM="http://$UMN_ADMIN_TAILSCALE_IP:8787" nohup python server/umn_bootstrap_proxy.py --host 127.0.0.1 --port 8789 > logs/umn-bootstrap-proxy.log 2>&1 &
+          echo $! > runtime/umn-bootstrap-proxy.pid
+          PROXY_READY=0
+          for attempt in $(seq 1 20); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8789/health >/dev/null 2>&1; then PROXY_READY=1; break; fi
+            sleep 1
+          done
+          if [ "$PROXY_READY" -ne 1 ]; then
+            echo "::error::UMN bootstrap relay did not become ready."
+            cat logs/umn-bootstrap-proxy.log || true
+            exit 1
+          fi
+          BOOTSTRAP_URL=""
+          : > logs/umn-state-tunnel.log
+          for tunnel_attempt in $(seq 1 4); do
+            ATTEMPT_LOG="logs/umn-state-tunnel-attempt-$tunnel_attempt.log"
+            : > "$ATTEMPT_LOG"
+            nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8789 > "$ATTEMPT_LOG" 2>&1 &
+            TUNNEL_PID=$!
+            echo "$TUNNEL_PID" > runtime/umn-state-tunnel.pid
+            for attempt in $(seq 1 30); do
+              CANDIDATE_URL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$ATTEMPT_LOG" | tail -n 1 || true)"
+              if [ -n "$CANDIDATE_URL" ] && curl -fsS --max-time 5 "$CANDIDATE_URL/health" >/dev/null 2>&1; then
+                BOOTSTRAP_URL="$CANDIDATE_URL"
+                break
+              fi
+              kill -0 "$TUNNEL_PID" 2>/dev/null || break
+              sleep 2
+            done
+            cat "$ATTEMPT_LOG" >> logs/umn-state-tunnel.log
+            if [ -n "$BOOTSTRAP_URL" ]; then
+              break
+            fi
+            kill "$TUNNEL_PID" 2>/dev/null || true
+            wait "$TUNNEL_PID" 2>/dev/null || true
+            if [ "$tunnel_attempt" -lt 4 ]; then
+              BACKOFF=$((tunnel_attempt * 15))
+              echo "[UMN] Cloudflare Quick Tunnel attempt $tunnel_attempt did not become ready; retrying after ${BACKOFF}s."
+              sleep "$BACKOFF"
+            fi
+          done
+          if [ -z "$BOOTSTRAP_URL" ]; then
+            echo "::error::Secure UMN state bootstrap tunnel did not become ready after four attempts."
+            cat logs/umn-state-tunnel.log || true
+            exit 1
+          fi
+          echo "$BOOTSTRAP_URL" | tee -a logs/umn-state-tunnel.log
+          # GITHUB_ENV is applied only to later workflow steps; export locally as well
+          # because the discovery publisher below runs in this same shell process.
+          export UMN_STATE_BOOTSTRAP_URL="$BOOTSTRAP_URL"
+          echo "UMN_STATE_BOOTSTRAP_URL=$BOOTSTRAP_URL" >> "$GITHUB_ENV"
+
+          python - <<'PY'
+          import base64, json, os, time
+          import jwt, requests
+          app_id = str(os.environ.get("UMN_GH_APP_ID", "")).strip()
+          private_key = os.environ.get("UMN_GH_APP_PRIVATE_KEY", "").strip()
+          private_key = private_key.replace("\\r\\n", "\\n").replace("\\n", "\n")
+          if not app_id.isdigit() or not private_key:
+              raise SystemExit("::error::Existing Admin GitHub App credentials are unavailable.")
+          now = int(time.time())
+          app_jwt = jwt.encode({"iat": now - 60, "exp": now + 540, "iss": int(app_id)}, private_key, algorithm="RS256")
+          headers = {"Accept":"application/vnd.github+json","Authorization":f"Bearer {app_jwt}","X-GitHub-Api-Version":"2022-11-28"}
+          repository = "Iustin-dev2014/Minecraft-Hosting"
+          installation = requests.get(f"https://api.github.com/repos/{repository}/installation", headers=headers, timeout=20)
+          if installation.status_code != 200:
+              raise SystemExit(f"::error::Cannot locate existing GitHub App installation for discovery publication (HTTP {installation.status_code}).")
+          token_response = requests.post(
+              f"https://api.github.com/app/installations/{installation.json()['id']}/access_tokens",
+              headers=headers, json={"repositories":["Minecraft-Hosting"],"permissions":{"contents":"write"}}, timeout=20)
+          if token_response.status_code != 201:
+              raise SystemExit(f"::error::Cannot obtain existing GitHub App installation token (HTTP {token_response.status_code}).")
+          gh_headers = {"Accept":"application/vnd.github+json","Authorization":f"Bearer {token_response.json()['token']}","X-GitHub-Api-Version":"2022-11-28"}
+          url = f"https://api.github.com/repos/{repository}/contents/umn-gateway.json"
+          current = requests.get(url, headers=gh_headers, params={"ref":"main"}, timeout=20)
+          if current.status_code != 200:
+              raise SystemExit(f"::error::Cannot read central discovery document (HTTP {current.status_code}).")
+          document = json.loads(base64.b64decode(current.json()["content"]).decode("utf-8"))
+          bootstrap = os.environ["UMN_STATE_BOOTSTRAP_URL"]
+          if not bootstrap.startswith("https://") or not bootstrap.endswith(".trycloudflare.com"):
+              raise SystemExit("::error::Generated bootstrap endpoint failed URL validation.")
+          document["schema_version"] = 2
+          document["bootstrap"] = {
+              "url": bootstrap,
+              "path": "/get/tailscale-state",
+              "oidc_audience": "urn:umn-tailscale-state-v1",
+              "transport": "https"
+          }
+          body = {
+              "message":"UMN: publish authenticated encrypted state bootstrap endpoint",
+              "content":base64.b64encode((json.dumps(document,indent=2)+"\n").encode()).decode(),
+              "branch":"main",
+              "sha":current.json()["sha"]
+          }
+          published = requests.put(url, headers=gh_headers, json=body, timeout=30)
+          if published.status_code not in (200,201):
+              raise SystemExit(f"::error::Unable to publish secure bootstrap URL (HTTP {published.status_code}): {published.text[:400]}")
+          verify = requests.get(url, headers=gh_headers, params={"ref":"main"}, timeout=20)
+          if verify.status_code != 200:
+              raise SystemExit(f"::error::Bootstrap discovery read-back failed (HTTP {verify.status_code}).")
+          confirmed = json.loads(base64.b64decode(verify.json()["content"]).decode("utf-8"))
+          if confirmed.get("bootstrap",{}).get("url") != bootstrap:
+              raise SystemExit("::error::Bootstrap discovery read-back did not match the active tunnel.")
+          print("Authenticated encrypted UMN state bootstrap endpoint published and verified.")
+          print("The URL is public discovery metadata; all state routes require a verified GitHub OIDC token.")
+          PY
+          echo "UMN encrypted state bootstrap is online over HTTPS."
+
+      - name: Automatically configure UMN split DNS in Tailscale
+        shell: bash
+        env:
+          TS_API_CLIENT_ID: ${{ secrets.UMN_TS_ADMIN_CLIENT_ID }}
+          TS_API_CLIENT_SECRET: ${{ secrets.UMN_TS_ADMIN_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          ADMIN_IP="${UMN_ADMIN_TAILSCALE_IP:?Admin Tailscale IPv4 was not exported by the startup step.}"
+
+          # Exchange the existing private OAuth client credentials for a
+          # short-lived API token limited to DNS operations.
+          TOKEN_RESPONSE="$(curl --fail-with-body --silent --show-error --request POST \
+            --data-urlencode "client_id=$TS_API_CLIENT_ID" \
+            --data-urlencode "client_secret=$TS_API_CLIENT_SECRET" \
+            --data-urlencode "grant_type=client_credentials" \
+            --data-urlencode "scope=dns" \
+            https://api.tailscale.com/api/v2/oauth/token)"
+          TS_API_TOKEN="$(printf '%s' "$TOKEN_RESPONSE" | jq -er '.access_token')"
+          unset TOKEN_RESPONSE TS_API_CLIENT_SECRET
+
+          # PATCH changes only umn.internal and preserves every other split-DNS
+          # domain already configured in the user's tailnet.
+          SPLIT_DNS_PATCH="$(jq -cn --arg ip "$ADMIN_IP" '{"umn.internal": [$ip]}')"
+          curl --fail-with-body --silent --show-error --request PATCH \
+            https://api.tailscale.com/api/v2/tailnet/-/dns/split-dns \
+            --header "Authorization: Bearer $TS_API_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data "$SPLIT_DNS_PATCH" >/tmp/umn-split-dns-update.json
+
+          curl --fail-with-body --silent --show-error \
+            https://api.tailscale.com/api/v2/tailnet/-/dns/split-dns \
+            --header "Authorization: Bearer $TS_API_TOKEN" \
+            -o /tmp/umn-split-dns-current.json
+          if ! jq -e --arg ip "$ADMIN_IP" '."umn.internal" == [$ip]' \
+            /tmp/umn-split-dns-current.json >/dev/null; then
+            echo "::error::Tailscale restricted nameserver configuration is not exactly the current Admin IP for umn.internal."
+            echo "Expected: {\"umn.internal\":[\"$ADMIN_IP\"]}"
+            echo "Actual split-DNS configuration:"
+            cat /tmp/umn-split-dns-current.json
+            exit 1
+          fi
+
+          unset TS_API_TOKEN
+          echo "Verified restricted nameserver mapping: umn.internal -> $ADMIN_IP"
+          echo "CoreDNS UDP/TCP service was independently verified before this API update."
+
+      - name: Confirm private DASHBIRD dashboard and Admin API
+        id: umn-dashboard-health
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 10 "http://$UMN_ADMIN_TAILSCALE_IP:8787/health" >/dev/null
+          DASHBOARD_CODE="$(curl -sS --max-time 10 -o /tmp/umn-dashboard-login.html -w '%{http_code}' "http://$UMN_ADMIN_TAILSCALE_IP:8787/dashboard")"
+          if [ "$DASHBOARD_CODE" != "200" ] || ! grep -q "DASHBIRD" /tmp/umn-dashboard-login.html; then
+            echo "::error::DASHBIRD private dashboard failed its startup smoke check (HTTP $DASHBOARD_CODE)."
+            cat logs/umn-api.log || true
+            exit 1
+          fi
+          RESET_INVALID_CODE="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "http://$UMN_ADMIN_TAILSCALE_IP:8787/reset/not-a-valid-token")"
+          if [ "$RESET_INVALID_CODE" != "404" ]; then
+            echo "::error::Password reset endpoint did not return HTTP 404 (got $RESET_INVALID_CODE)."
+            exit 1
+          fi
+          echo "Private DASHBIRD dashboard and password reset endpoint passed startup checks."
+
+      - name: Install and start private UMN Mail (Stalwart)
+        id: umn-mail-service
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/umn-mail-service.py configure
+          python scripts/umn-mail-service.py health
+
+      - name: One-time recovery START for the offline Minecraft Hosting runner
+        id: umn-hosting-recovery
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UMN_GH_APP_ID: ${{ vars.UMN_GH_APP_ID }}
+          UMN_GH_APP_PRIVATE_KEY: ${{ secrets.UMN_GH_APP_PRIVATE_KEY }}
+        run: python3 .github/scripts/umn-admin-bootstrap-hosting.py
+
+      - name: Keep UMN Admin services available
+        # Do not let always() restart the long-lived service loop after a GitHub UI cancellation.
+        if: ${{ !cancelled() && steps.umn-admin-tailscale-verify.outcome == 'success' && steps.umn-dashboard-health.outcome == 'success' }}
+        shell: bash
+        env:
+          SERVICE_MINUTES: ${{ inputs.service_minutes || '340' }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          UMN_GH_APP_PRIVATE_KEY: ${{ secrets.UMN_GH_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          END=$(( $(date +%s) + SERVICE_MINUTES * 60 ))
+          NEXT_MAIL_BACKUP=$(( $(date +%s) + 120 ))
+          echo "UMN Admin services will remain active for $SERVICE_MINUTES minutes."
+          echo "UMN Mail PostgreSQL snapshots are scheduled every 120 seconds."
+          while [ "$(date +%s)" -lt "$END" ]; do
+            if ! kill -0 "$(cat runtime/umn-api.pid)" 2>/dev/null; then
+              echo "::error::UMN registry API stopped unexpectedly."
+              cat logs/umn-api.log || true
+              exit 1
+            fi
+            if ! curl -fsS --max-time 5 "http://$UMN_ADMIN_TAILSCALE_IP:8787/health" >/dev/null; then
+              echo "::error::UMN registry API health check failed."
+              cat logs/umn-api.log || true
+              exit 1
+            fi
+            if ! curl -fsS --max-time 5 "$UMN_STATE_BOOTSTRAP_URL/health" >/dev/null; then
+              echo "::error::UMN secure state bootstrap tunnel health check failed."
+              cat logs/umn-state-tunnel.log || true
+              exit 1
+            fi
+            if ! docker inspect -f '{{.State.Running}}' umn-coredns 2>/dev/null | grep -q true; then
+              echo "::error::UMN CoreDNS container is no longer running."
+              docker logs umn-coredns || true
+              exit 1
+            fi
+            if sudo systemctl is-active --quiet stalwart 2>/dev/null; then
+              if ! python scripts/umn-mail-service.py health; then
+                echo "::error::UMN Mail health check failed. Stopping Stalwart to prevent accepting mail in an unhealthy state."
+                sudo systemctl stop stalwart || true
+              fi
+            fi
+            NOW="$(date +%s)"
+            if [ "$NOW" -ge "$NEXT_MAIL_BACKUP" ]; then
+              if python scripts/umn-mail-backup.py backup; then
+                NEXT_MAIL_BACKUP=$(( $(date +%s) + 120 ))
+              else
+                echo "::error::UMN Mail database snapshot failed. DASHBIRD remains online; stop Stalwart immediately so no new mail is accepted without a verified backup."
+                if sudo systemctl is-active --quiet stalwart 2>/dev/null; then
+                  sudo systemctl stop stalwart
+                  echo "::error::Stalwart was stopped because its signed PostgreSQL backup failed."
+                fi
+                NEXT_MAIL_BACKUP=$(( $(date +%s) + 120 ))
+              fi
+            fi
+            sleep 10
+          done
+          echo "UMN Admin service window completed."
+
+      - name: Show final registry summary
+        if: always()
+        shell: bash
+        run: |
+          echo "========== UMN ADMIN SUMMARY =========="
+          if [ -f database/instances.json ]; then
+            python - <<'PY'
+          import json
+          from pathlib import Path
+          data=json.loads(Path("database/instances.json").read_text())
+          items=list(data.get("instances",{}).values())
+          print("Registered instances:", len(items))
+          for item in items:
+              print(f"- {item.get('instance_id')} | {item.get('status')} | {item.get('repository')} | {item.get('dns_name')}")
+          PY
+          fi
+          echo "======================================="
+
+      - name: Save final encrypted UMN Admin Tailscale identity
+        # The identity was already saved immediately after verification; skip a second network save on cancellation.
+        if: ${{ always() && !cancelled() && steps.umn-admin-tailscale.outcome == 'success' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UMN_GH_APP_PRIVATE_KEY: ${{ secrets.UMN_GH_APP_PRIVATE_KEY }}
+        run: bash .github/scripts/umn-admin-save-tailscale-state.sh
+
+      - name: Capture Admin service diagnostics before shutdown
+        if: always()
+        shell: bash
+        run: |
+          echo "========== UMN API LOG (last 250 lines) =========="
+          if [ -f logs/umn-api.log ]; then tail -n 250 logs/umn-api.log; else echo "No API log file."; fi
+          echo "========== UMN BOOTSTRAP PROXY LOG (last 100 lines) =========="
+          if [ -f logs/umn-bootstrap-proxy.log ]; then tail -n 100 logs/umn-bootstrap-proxy.log; else echo "No bootstrap proxy log file."; fi
+          echo "========== UMN STATE TUNNEL LOG (last 100 lines) =========="
+          if [ -f logs/umn-state-tunnel.log ]; then tail -n 100 logs/umn-state-tunnel.log; else echo "No state tunnel log file."; fi
+
+      - name: Stop UMN Admin services
+        if: always()
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          if [ -f runtime/umn-state-tunnel.pid ]; then
+            kill "$(cat runtime/umn-state-tunnel.pid)" 2>/dev/null || true
+          fi
+          if [ -f runtime/umn-bootstrap-proxy.pid ]; then
+            kill "$(cat runtime/umn-bootstrap-proxy.pid)" 2>/dev/null || true
+          fi
+          if [ -f runtime/umn-api.pid ]; then
+            kill "$(cat runtime/umn-api.pid)" 2>/dev/null || true
+          fi
+          docker stop umn-coredns 2>/dev/null || true
+          docker rm umn-coredns 2>/dev/null || true
+          python scripts/umn-mail-service.py stop 2>/dev/null || true
+          sudo systemctl stop postgresql 2>/dev/null || true
+          # Stop the daemon without logging out; the tagged device remains in the tailnet as offline.
+          sudo systemctl stop tailscaled 2>/dev/null || true
+          echo "UMN Admin services stopped; persistent Tailscale device retained (offline)."

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "identity": "umn-admin",
+  "device_id": "nqRQt4R7Eh11CNTRL",
+  "hostname": "umn-admin",
+  "tailscale_ips": [
+    "100.113.203.119",
+    "fd7a:115c:a1e0::9536:cb78"
+  ],
+  "tags": [
+    "tag:umn-admin"
+  ]
+}

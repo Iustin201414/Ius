@@ -1,0 +1,52 @@
+{
+  "instances": {
+    "umn-1473573546": {
+      "account_id": "344413631",
+      "account_login": "Iustin-dev2014",
+      "actor": "umn-super-admin[bot]",
+      "actor_id": "362330107",
+      "dashboard_url": "https://keen-releases-principle-analysts.trycloudflare.com",
+      "dns_name": "umn-1473573546.umn.internal",
+      "event_name": "workflow_dispatch",
+      "instance_id": "umn-1473573546",
+      "java_version": "21",
+      "last_seen": "2026-11-30T18:33:36+00:00",
+      "lock_reason": "",
+      "lock_updated_at": "2026-11-30T12:34:36+00:00",
+      "locked": false,
+      "minecraft_address": "100.72.214.19:25565",
+      "minecraft_status": "offline",
+      "minecraft_version": "",
+      "policy_version": 9,
+      "ref": "refs/heads/main",
+      "registered_at": "2026-11-29T16:48:05+00:00",
+      "repository": "Iustin-dev2014/Minecraft-Hosting",
+      "repository_id": "1473573546",
+      "reset_at": null,
+      "reset_reason": "",
+      "resetted": false,
+      "revoked": false,
+      "run_attempt": "1",
+      "run_id": "46485535587",
+      "server_software": "",
+      "sha": "38b36acfdf51f1a396f2c1bfc53cd744aaa32510",
+      "start_dispatch_url": "https://github.com/Iustin-dev2014/Minecraft-Hosting/actions/runs/46435403781",
+      "start_requested_at": "2026-11-30T14:14:18+00:00",
+      "status": "starting",
+      "tailscale_ip": "100.72.214.19",
+      "tailscale_share": {
+        "accepted": false,
+        "created_at": "2026-11-30T12:36:07+00:00",
+        "device_id": "8431996383952866",
+        "invite_id": "7176151453050102",
+        "registration_epoch": 14
+      },
+      "unregistered": false,
+      "workflow": "Minecraft Hosting - Start UMN Instance",
+      "workflow_ref": "Iustin-dev2014/Minecraft-Hosting/.github/workflows/hosting-dispatch.yml@refs/heads/main"
+    }
+  },
+  "registration_epoch": 14,
+  "schema_version": 1,
+  "updated_at": "2026-11-30T18:33:36+00:00"
+}

@@ -1,0 +1,14 @@
+.:53 {
+    bind {$UMN_ADMIN_TAILSCALE_IP}
+    errors
+    health {$UMN_ADMIN_TAILSCALE_IP}:8080
+    ready {$UMN_ADMIN_TAILSCALE_IP}:8181
+    hosts /opt/umn/database/hosts.umn.internal umn.internal {
+        ttl 15
+        reload 5s
+        fallthrough
+    }
+    forward . 1.1.1.1 1.0.0.1
+    cache 30
+    log
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "status": "dispatched",
+  "instance_id": "umn-1473573546",
+  "repository": "Iustin-dev2014/Minecraft-Hosting",
+  "dispatch_started_at": "2026-11-29T18:50:03.496069+00:00",
+  "previous_run_id": "46289296717",
+  "session_minutes": 300,
+  "java_version": "21",
+  "workflow_url": "https://github.com/Iustin-dev2014/Minecraft-Hosting/actions",
+  "dispatched_at": "2026-11-29T18:50:05.820667+00:00"
+}

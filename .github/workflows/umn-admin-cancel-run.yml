@@ -1,0 +1,104 @@
+name: UMN Admin one-time session replacement
+
+'on':
+  push:
+    branches:
+      - main
+    paths:
+      - .github/umn-admin-node-cancel.trigger
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: umn-admin-one-time-cancel
+  cancel-in-progress: false
+
+jobs:
+  cancel-stale-admin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Find and forcibly stop previous GitHub Admin workflow runs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ROOT="https://api.github.com/repos/Iustin-dev2014/Admin"
+          HEADERS=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+
+          # The cancel-trigger commit also starts a fresh Admin run. Keep exactly
+          # the newest Admin Node run created from this commit (if it is already
+          # visible), and cancel every other active Admin Node run. Do NOT exclude
+          # all runs sharing the same SHA: repeated pushes can share that SHA and
+          # otherwise leave stale runners alive indefinitely.
+          curl -fsS "$ROOT/actions/workflows/433677024/runs?per_page=100" "${HEADERS[@]}" > /tmp/umn-admin-runs.json
+          KEEP_RUN_ID="$(jq -r --arg sha "$CURRENT_COMMIT" '
+            [.workflow_runs[] | select(.head_sha == $sha) | .id] | max // empty
+          ' /tmp/umn-admin-runs.json)"
+          echo "Keeping newest Admin run for this trigger commit: ${KEEP_RUN_ID:-none yet}"
+          mapfile -t TARGETS < <(jq -r --arg keep "$KEEP_RUN_ID" '
+            .workflow_runs[]
+            | select((.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "pending" or .status == "requested"))
+            | select((.id|tostring) != $keep)
+            | .id
+          ' /tmp/umn-admin-runs.json)
+
+          if [ "${#TARGETS[@]}" -eq 0 ]; then
+            echo "No previous active Admin workflow run needs cancellation."
+            exit 0
+          fi
+
+          for RUN_ID in "${TARGETS[@]}"; do
+            API="$ROOT/actions/runs/$RUN_ID"
+            STATUS="$(curl -fsS "$API" "${HEADERS[@]}" | jq -r .status)"
+            if [ "$STATUS" = "completed" ]; then
+              echo "Admin run $RUN_ID already completed."
+              continue
+            fi
+
+            echo "Requesting cancellation of previous GitHub Actions Admin run $RUN_ID..."
+            CODE="$(curl -sS -o /tmp/umn-admin-cancel.json -w '%{http_code}' -X POST "$API/cancel" "${HEADERS[@]}")"
+            if [ "$CODE" != "202" ] && [ "$CODE" != "409" ]; then
+              cat /tmp/umn-admin-cancel.json || true
+              echo "::error::GitHub rejected cancellation of Admin run $RUN_ID (HTTP $CODE)."
+              exit 1
+            fi
+
+            STOPPED=false
+            for attempt in $(seq 1 10); do
+              STATUS="$(curl -fsS "$API" "${HEADERS[@]}" | jq -r .status)"
+              if [ "$STATUS" = "completed" ]; then
+                STOPPED=true
+                break
+              fi
+              sleep 2
+            done
+
+            if [ "$STOPPED" != true ]; then
+              echo "Normal cancellation did not finish in 20 seconds; requesting GitHub force-cancel."
+              FORCE_CODE="$(curl -sS -o /tmp/umn-admin-force-cancel.json -w '%{http_code}' -X POST "$API/force-cancel" "${HEADERS[@]}")"
+              if [ "$FORCE_CODE" != "202" ] && [ "$FORCE_CODE" != "409" ]; then
+                cat /tmp/umn-admin-force-cancel.json || true
+                echo "::error::GitHub rejected force-cancel for Admin run $RUN_ID (HTTP $FORCE_CODE)."
+                exit 1
+              fi
+              for attempt in $(seq 1 10); do
+                STATUS="$(curl -fsS "$API" "${HEADERS[@]}" | jq -r .status)"
+                if [ "$STATUS" = "completed" ]; then
+                  STOPPED=true
+                  break
+                fi
+                sleep 2
+              done
+            fi
+
+            if [ "$STOPPED" != true ]; then
+              echo "::error::Admin run $RUN_ID did not reach completed after normal and forced cancellation."
+              exit 1
+            fi
+            echo "GitHub confirms Admin run $RUN_ID is completed/cancelled."
+          done

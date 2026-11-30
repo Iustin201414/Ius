@@ -1,0 +1,17 @@
+one-time-bootstrap=2026-11-29
+purpose=replace-ephemeral-admin-node-with-persistent-encrypted-state
+retry=2026-11-29T18:34Z
+fix=read-root-owned-tailscale-state-with-sudo
+retry=2026-11-29T18:35Z
+hosting-fix=use-sudo-for-root-owned-state-and-replace-failed-run
+retry=2026-11-29T18:37Z
+restore-fix=include-persisted-tailscale-operator-flag
+retry=2026-11-29T18:38Z
+hosting-metadata-repaired=remove-unrestorable-device-record
+verify-admin-device=2026-11-29T18:39Z
+retry=2026-11-29T18:43Z
+marker-fix=correct-json-newline
+keepalive-after-recovery-failure=2026-11-29T18:42Z
+retry=2026-11-29T18:44Z
+orphan-metadata-cleared=true
+save-device-metadata=2026-11-29T18:44Z
